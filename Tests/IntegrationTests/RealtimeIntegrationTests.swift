@@ -14,7 +14,6 @@
   import CustomDump
   import Foundation
   import Logging
-  import OSLog
   @_spi(Experimental) @_spi(Testing) import Supabase
   import TestHelpers
   import Testing
@@ -40,11 +39,9 @@
     private static func makeClient(label: String, clock: TestClock<Duration>) throws
       -> SupabaseClient
     {
-      var global = SupabaseClient.Configuration.Global(
-        logger: Logging.Logger(label: label) {
-          OSLogHandler(label: $0, subsystem: "realtime.integration.tests")
-        }
-      )
+      var logger = Logging.Logger(label: label)
+      logger.logLevel = .trace
+      var global = SupabaseClient.Configuration.Global(logger: logger)
       global.clock = clock
       return try SupabaseClient(
         supabaseURL: URL(string: DotEnv.supabaseURL)!,
@@ -457,12 +454,7 @@
       ).session
       let accessToken = try #require(session?.accessToken)
 
-      let pushed = try await withTimeout(.seconds(5)) {
-        while !Task.isCancelled, await realtime.accessToken != accessToken {
-          await Task.yield()
-        }
-        return await realtime.accessToken == accessToken
-      }
+      let pushed = await waitUntil(timeout: 5) { await realtime.accessToken == accessToken }
       #expect(pushed)
     }
 
@@ -792,6 +784,61 @@
         let record = try #require(try received[0].record?.decode(as: Entry.self))
         #expect(record.key == testKey1)
         #expect(record.key != testKey2)
+
+        await channel.unsubscribe()
+      }
+    }
+
+    /// The server builds a Postgres array literal from `in.(…)` without changing the inner text,
+    /// so an element the SDK leaves unquoted is read as array syntax: `NULL` as SQL NULL, an empty
+    /// element as nothing, and braces as array structure. Each of these keys must still match.
+    @Test
+    func postgresChangesInFilterMatchesArrayLiteralUnsafeKeys() async throws {
+      let client = client
+      try await withMainSerialExecutor {
+        try await client.realtime.connect()
+
+        let channel = await client.realtime.channel("postgres-in-filter-unsafe-elements")
+
+        struct Entry: Codable, Equatable {
+          let key: String
+        }
+
+        let matchingKeys = [
+          "", "NULL", "null", "a{b", "a}b", "a(b", "a)b", "a,b", #"a"b"#, "plain",
+        ]
+        let decoyKey = UUID().uuidString
+
+        let filtered = await channel.postgresChanges(
+          event: .insert,
+          schema: "public",
+          table: "key_value_storage",
+          filter: .in("key", values: matchingKeys)
+        )
+        let events = await channel.events()
+
+        try await channel.subscribe()
+
+        _ = try await withTimeout(.seconds(10)) {
+          await events.first(where: { $0 == .postgresChangesReady })
+        }
+
+        _ = try await client.from("key_value_storage")
+          .insert(["key": decoyKey, "value": "decoy"]).execute()
+        for key in matchingKeys {
+          _ = try await client.from("key_value_storage")
+            .insert(["key": key, "value": "match"]).execute()
+        }
+
+        let received = try await withTimeout(.seconds(10)) {
+          await filtered.prefix(matchingKeys.count).collect()
+        }
+
+        let receivedKeys = try received.map {
+          try #require(try $0.record?.decode(as: Entry.self)).key
+        }
+        #expect(Set(receivedKeys) == Set(matchingKeys))
+        #expect(!receivedKeys.contains(decoyKey))
 
         await channel.unsubscribe()
       }

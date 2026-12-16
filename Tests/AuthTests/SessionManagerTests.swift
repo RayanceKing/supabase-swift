@@ -727,6 +727,42 @@ struct SessionManagerTests {
     expectNoDifference(tokenRequestCount, 1)
   }
 
+  @Test(arguments: [TransientRefreshFailure.transport, .serviceUnavailable])
+  func refreshAfterATransientFailureSendsANewRequest(
+    _ failure: TransientRefreshFailure
+  ) async throws {
+    let requests = LockIsolated(0)
+    http.respond(when: { $0.url?.path.contains("/token") == true }) { _, _ in
+      let request = requests.withValue {
+        $0 += 1
+        return $0
+      }
+      if request == 1 { return try failure.response() }
+      return (
+        HTTPResponse(status: .ok), try AuthClient.Configuration.jsonEncoder.encode(Session.valid)
+      )
+    }
+
+    let first = await Task { try await dependencies.redeem("flaky") }.result
+    let second = try await dependencies.redeem("flaky")
+
+    #expect(first.error != nil)
+    expectNoDifference(second.refreshToken, Session.valid.refreshToken)
+    expectNoDifference(tokenRequestCount, 2)
+  }
+
+  enum TransientRefreshFailure: Sendable {
+    case transport
+    case serviceUnavailable
+
+    func response() throws -> (HTTPResponse, Data) {
+      switch self {
+      case .transport: throw URLError(.notConnectedToInternet)
+      case .serviceUnavailable: (HTTPResponse(status: .serviceUnavailable), Data())
+      }
+    }
+  }
+
   @Test
   func commitClearsTheCachedRefreshFailure() async throws {
     rateLimitedTokenResponse()
@@ -929,7 +965,7 @@ struct SessionManagerTests {
     _ = await Task { try await dependencies.redeem(held.refreshToken) }
       .result
 
-    #expect(dependencies.sessionStore.currentStatus == .signedOut(.sessionRevoked))
+    #expect(dependencies.sessionStore.currentStatus == .signedOut(.sessionExpired))
   }
 
   @Test
@@ -955,7 +991,7 @@ struct SessionManagerTests {
     let cached = await Task { try await dependencies.redeem(held.refreshToken) }.result
 
     #expect((cached.error as? AuthError)?.code == .refreshTokenAlreadyUsed)
-    #expect(dependencies.sessionStore.currentStatus == .signedOut(.sessionRevoked))
+    #expect(dependencies.sessionStore.currentStatus == .signedOut(.sessionExpired))
     expectNoDifference(tokenRequestCount, 1)
   }
 
@@ -1005,7 +1041,7 @@ struct SessionManagerTests {
     let collected = await settled(events, count: 2)
     expectNoDifference(tokenRequestCount, 1)
     expectNoDifference(collected, [.initialSession, .signedOut])
-    #expect(dependencies.sessionStore.currentStatus == .signedOut(.sessionRevoked))
+    #expect(dependencies.sessionStore.currentStatus == .signedOut(.sessionExpired))
   }
 
   @Test
@@ -1119,9 +1155,9 @@ struct RefreshFailure: Sendable, CustomTestStringConvertible {
   static let all: [Self] = [
     .coded("refresh_token_not_found", status: .badRequest, outcome: .signsOut(.sessionExpired)),
     .coded("session_expired", status: .badRequest, outcome: .signsOut(.sessionExpired)),
-    .coded("refresh_token_already_used", status: .badRequest, outcome: .signsOut(.sessionRevoked)),
-    .coded("session_not_found", status: .forbidden, outcome: .signsOut(.sessionRevoked)),
-    .coded("user_banned", status: .forbidden, outcome: .signsOut(.sessionRevoked)),
+    .coded("refresh_token_already_used", status: .badRequest, outcome: .signsOut(.sessionExpired)),
+    .coded("session_not_found", status: .forbidden, outcome: .signsOut(.sessionExpired)),
+    .coded("user_banned", status: .forbidden, outcome: .signsOut(.sessionExpired)),
     Self(
       testDescription: "invalid_grant",
       response: {

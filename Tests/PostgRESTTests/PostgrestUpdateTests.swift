@@ -23,6 +23,8 @@ struct PostgrestUpdateTests {
     var dueAt: String?
     var remindAt: Date
     var snoozedUntil: Date?
+    var dueOn: _PostgresDate
+    var doneOn: _PostgresDate?
 
     enum CodingKeys: String, CodingKey {
       case id
@@ -30,6 +32,8 @@ struct PostgrestUpdateTests {
       case dueAt = "due_at"
       case remindAt = "remind_at"
       case snoozedUntil = "snoozed_until"
+      case dueOn = "due_on"
+      case doneOn = "done_on"
     }
 
     struct Columns: Sendable {
@@ -38,6 +42,8 @@ struct PostgrestUpdateTests {
       let dueAt = _PostgrestNullableColumn<Todo, String>("due_at")
       let remindAt = _PostgrestColumn<Todo, Date>("remind_at")
       let snoozedUntil = _PostgrestNullableColumn<Todo, Date>("snoozed_until")
+      let dueOn = _PostgrestColumn<Todo, _PostgresDate>("due_on")
+      let doneOn = _PostgrestNullableColumn<Todo, _PostgresDate>("done_on")
     }
 
     static let columns = Columns()
@@ -120,6 +126,46 @@ struct PostgrestUpdateTests {
         "snoozed_until": .string(date.iso8601String),
       ]
     )
+  }
+
+  @Test
+  func serverTimeSendsNowToADateColumn() throws {
+    let update = _PostgrestUpdate<Todo> {
+      $0.remindAt = .serverTime
+      $0.snoozedUntil = .serverTime
+    }
+    let body = try JSONEncoder.supabase().encode(update)
+    let decoded = try JSONDecoder().decode([String: JSONValue].self, from: body)
+    #expect(decoded == ["remind_at": "now", "snoozed_until": "now"])
+  }
+
+  @Test
+  func aDayColumnTakesADayNilOrServerTime() throws {
+    let day = _PostgresDate(year: 2026, month: 12, day: 1)
+    let update = _PostgrestUpdate<Todo> {
+      $0.dueOn = day
+      $0.doneOn = nil
+    }
+    expectNoDifference(try encoded(update), ["due_on": "2026-12-01", "done_on": .null])
+
+    let serverTime = _PostgrestUpdate<Todo> {
+      $0.dueOn = .serverTime
+      $0.doneOn = .serverTime
+    }
+    expectNoDifference(try encoded(serverTime), ["due_on": "now", "done_on": "now"])
+  }
+
+  @Test
+  func aNullableDateColumnCanStillBeClearedOrSetToADate() throws {
+    let date = Date(timeIntervalSince1970: 0)
+    let cleared = _PostgrestUpdate<Todo> { $0.snoozedUntil = nil }
+    expectNoDifference(try encoded(cleared), ["snoozed_until": .null])
+
+    let optionalDate: Date? = date
+    let set = _PostgrestUpdate<Todo> { $0.snoozedUntil = optionalDate }
+    let body = try JSONEncoder.supabase().encode(set)
+    let decoded = try JSONDecoder().decode([String: JSONValue].self, from: body)
+    #expect(decoded == ["snoozed_until": .string(date.iso8601String)])
   }
 
   @Test

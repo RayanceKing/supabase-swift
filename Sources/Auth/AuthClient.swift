@@ -1217,6 +1217,9 @@ public final class AuthClient: Sendable {
   /// ``AuthEvent/signedOut``. A sign-out ends refresh tokens only: an access token stays valid
   /// until it expires.
   ///
+  /// A sign-in that finishes after the sign-out, even one that started before it, stores its new
+  /// session. A call that changes the signed-out session, such as an MFA verify, does not.
+  ///
   /// - Parameter scope: Which sessions to end.
   /// - Throws: An error of kind ``AuthError/Kind-swift.struct/sessionMissing`` for `.others` when
   ///   no session is stored, or when another sign-in replaced the session during its refresh.
@@ -1586,17 +1589,18 @@ public final class AuthClient: Sendable {
   ///
   /// - Parameter credentials: The ID token and the values the server needs to check it.
   /// - Returns: The new session.
-  /// - Throws: ``AuthError/sessionMissing`` when no user is signed in. Else the error of the
+  /// - Throws: ``AuthError/sessionMissing`` when no user is signed in, or when a sign-out or
+  ///   another sign-in replaced the session while the request was out. Else the error of the
   ///   request.
   @discardableResult
   public func linkIdentity(idToken credentials: IDTokenCredentials) async throws -> Session {
-    let session = try await api.execute(
-      authAPI.signInWithIDToken(credentials: credentials, linkingTo: session().accessToken)
+    let current = try await session()
+    let linked = try await api.execute(
+      authAPI.signInWithIDToken(credentials: credentials, linkingTo: current.accessToken)
     )
-
-    try await sessionStore.commit(.signedIn(session, event: .userUpdated))
-
-    return session
+    try await sessionStore.commit(
+      .upgraded(linked, event: .userUpdated, replacing: current.refreshToken))
+    return linked
   }
 
   /// Returns the URL that links an OAuth identity to the signed-in user.
@@ -1884,6 +1888,9 @@ public final class AuthClient: Sendable {
   /// The Auth server verifies every other token through ``user(jwt:)``: a token signed with a
   /// symmetric key (HS256), a token without a `kid`, and a token whose key the client cannot find.
   ///
+  /// A token verified on the device stays valid until its `exp`, also after a sign-out, a revoked
+  /// session, or a deleted user. ``VerifiedClaims`` lists what verification does not prove.
+  ///
   /// - Parameters:
   ///   - jwt: The token to verify.
   ///   - options: Options that change how the token is verified.
@@ -1891,8 +1898,10 @@ public final class AuthClient: Sendable {
   /// - Throws: An error of kind ``AuthError/Kind-swift.struct/jwtVerificationFailed`` when the
   ///   token is malformed, has no `exp` or `sub` claim, has expired (unless
   ///   ``ClaimsOptions/allowsExpired`` is `true`), or has an invalid signature. The client checks
-  ///   the structure and the `exp` and `sub` claims before it sends any request. The error of
-  ///   ``user(jwt:)`` when the Auth server rejects the token.
+  ///   the structure and the `exp` and `sub` claims before it sends any request. A token verified
+  ///   on the device whose `nbf` claim is more than 60 seconds ahead of the device clock is also
+  ///   rejected, also when ``ClaimsOptions/allowsExpired`` is `true`. The error of
+  ///   ``user(jwt:)`` when the Auth server rejects the token, for example a token before its `nbf`.
   public func claims(jwt: String, options: ClaimsOptions = .init()) async throws -> VerifiedClaims {
     guard let decodedJWT = JWT.decode(jwt) else {
       throw AuthError.jwtVerificationFailed("Invalid JWT structure")
@@ -1914,8 +1923,17 @@ public final class AuthClient: Sendable {
     guard isValid else {
       throw AuthError.jwtVerificationFailed("Invalid JWT signature")
     }
+    if let notBefore = claims.notBefore,
+      notBefore.timeIntervalSince(now()) > Self.notBeforeClockSkew
+    {
+      throw AuthError.jwtVerificationFailed("JWT is not yet valid")
+    }
     return claims
   }
+
+  /// How far ahead of the local clock a verified token's `nbf` can be, so a device clock that runs
+  /// behind the Auth server's does not reject a token that was just issued.
+  private static let notBeforeClockSkew: TimeInterval = 60
 
   private func signingKey(for header: JWTHeader, options: ClaimsOptions) async throws -> JWK? {
     guard !header.alg.hasPrefix("HS"), let kid = header.kid else {

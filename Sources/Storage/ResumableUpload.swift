@@ -26,10 +26,11 @@ import Logging
 ///
 /// The handle outlives whoever created it, like a `Task`. Cancelling a task that awaits
 /// ``start()``, ``result``, ``progress()`` or ``statusChanges()`` only ends that await; the
-/// upload keeps going until ``pause()``, ``cancel()``, completion or failure. After a network failure the
-/// upload retries, with a `HEAD` for the server's offset before each attempt, until
-/// ``ResumableUploadConfiguration/retryTimeout`` is spent; then it fails and its record stays
-/// on disk for ``resume()``, in this process or the next.
+/// upload keeps going until ``pause()``, ``cancel()``, completion or failure. Once ``start()``
+/// has created the upload, a network failure or an HTTP 408, 429 or 5xx while sending chunks is
+/// retried, with a `HEAD` for the server's offset before each attempt, within ``ResumableUploadConfiguration/retryDelays`` and
+/// ``ResumableUploadConfiguration/retryTimeout``; then it fails and its record stays on disk for
+/// ``resume()``, in this process or the next.
 ///
 /// - Warning: Experimental. Opt in with `@_spi(Experimental) import Supabase` (or `import
 ///   Storage`); the API may change in a future release.
@@ -57,8 +58,8 @@ public actor ResumableUpload {
     case paused
     /// Every byte is on the server.
     case completed(UploadedObject)
-    /// Gave up. A transport failure keeps the record, so ``ResumableUpload/resume()`` can try
-    /// again; a server rejection removes it.
+    /// Gave up. A transient failure (a network failure, or an HTTP 408, 429 or 5xx) keeps the
+    /// record, so ``ResumableUpload/resume()`` can try again; a server rejection removes it.
     case failed(StorageError)
     /// Stopped by ``ResumableUpload/cancel()``; the server's copy and the record are gone, unless
     /// another handle for the same upload drives them.
@@ -96,6 +97,8 @@ public actor ResumableUpload {
   public nonisolated let path: String
   /// The size of the upload.
   public nonisolated let totalBytes: Int64
+  /// The signed-in user the upload is made for, which its record keeps.
+  nonisolated let owner: String?
 
   /// Where the upload is now. ``statusChanges()`` reports every change.
   public private(set) var status: Status {
@@ -163,8 +166,8 @@ public actor ResumableUpload {
     }
   }
 
-  /// Removes `record` unless a handle for it has started and is not yet terminal in this
-  /// process. Holds the lock ``start()`` claims the record under, so a start never loses its
+  /// Removes `record`, if it is still the one on disk, unless a handle for it has started and is
+  /// not yet terminal in this process. Holds the lock ``start()`` claims the record under, so a start never loses its
   /// record to a concurrent removal.
   static func removeUnlessLive(
     _ record: ResumableUploadRecord, from store: ResumableStore, api: StorageAPI
@@ -172,7 +175,7 @@ public actor ResumableUpload {
     live.withValue { live in
       let entry = live[liveKey(fingerprint: record.fingerprint, api: api)]
       if entry?.upload != nil, entry?.started == true { return }
-      store.remove(record)
+      store.removeIfUnchanged(record)
     }
   }
 
@@ -181,7 +184,7 @@ public actor ResumableUpload {
     handle(fingerprint: record.fingerprint, api: api) {
       ResumableUpload(
         fingerprint: record.fingerprint, bucketID: record.bucketID, path: record.path,
-        totalBytes: record.totalBytes, input: .prepared(record.source),
+        totalBytes: record.totalBytes, owner: record.owner, input: .prepared(record.source),
         options: UploadOptions(
           contentType: record.contentType,
           cacheControl: CacheControl(rawValue: record.cacheControl),
@@ -191,14 +194,15 @@ public actor ResumableUpload {
   }
 
   init(
-    fingerprint: Fingerprint, bucketID: String, path: String, totalBytes: Int64, input: Input,
-    options: UploadOptions, api: StorageAPI
+    fingerprint: Fingerprint, bucketID: String, path: String, totalBytes: Int64,
+    owner: String?, input: Input, options: UploadOptions, api: StorageAPI
   ) {
     self.id = ID(rawValue: fingerprint.rawValue)
     self.fingerprint = fingerprint
     self.bucketID = bucketID
     self.path = path
     self.totalBytes = totalBytes
+    self.owner = owner
     self.input = input
     self.options = options
     self.api = api
@@ -248,6 +252,7 @@ public actor ResumableUpload {
   ///   ``Status/failed(_:)``.
   public func start() async throws {
     guard case .pending = status, !startInProgress else { return }
+    try checkOwner()
     startInProgress = true
     let key = liveKey
     let claimed = claimLive(key)
@@ -294,6 +299,30 @@ public actor ResumableUpload {
     }
   }
 
+  /// Refuses to send an upload made for a user other than the one signed in now, since the
+  /// requests would carry that user's token.
+  private nonisolated func checkOwner() throws {
+    if let error = ownerMismatch() { throw error }
+  }
+
+  private nonisolated func ownerMismatch() -> StorageError? {
+    guard api.configuration.resumableOwner() != owner else { return nil }
+    return StorageError(kind: .invalidRequest, message: "The upload was made for another user.")
+  }
+
+  /// Pauses every upload in flight in this process for a signed-in user of `api`'s project and
+  /// record directory, so none goes on with the next user's token after sign-out.
+  static func pauseUserUploads(api: StorageAPI) async {
+    let directory = ResumableStore(configuration: api.configuration.resumable).directory.path + "/"
+    let uploads = live.withValue { live in
+      live.filter { $0.key.hasPrefix(directory) }.compactMap(\.value.upload)
+    }
+    for upload in uploads
+    where upload.owner != nil && upload.api.configuration.url == api.configuration.url {
+      await upload.pause()
+    }
+  }
+
   /// Gives up the claim ``start()`` took on the record when it ends without uploading.
   private func releaseStart(_ key: String) {
     Self.live.withValue { live in
@@ -310,12 +339,14 @@ public actor ResumableUpload {
   }
 
   /// Continues a paused or failed upload from the offset the server reports. When ``start()``
-  /// failed with a transport error before the upload existed on the server, creates it again.
+  /// failed with a network failure, or an HTTP 408, 429 or 5xx, before the upload existed on the
+  /// server, creates it again.
   ///
   /// - Throws: The ``StorageError`` the server refused the upload with when ``start()`` failed
   ///   that way, or the error the new attempt fails with.
   public func resume() async throws {
     guard canResume else { return }
+    try checkOwner()
     await loop?.value
     guard canResume else { return }
     guard record != nil else { return try await startAgain() }
@@ -325,9 +356,9 @@ public actor ResumableUpload {
   }
 
   /// Runs ``start()`` again after it failed before the upload existed on the server. Only a
-  /// transport failure is worth another attempt; the server would refuse the same upload again.
+  /// transient failure is worth another attempt; the server would refuse the same upload again.
   private func startAgain() async throws {
-    if case .failed(let error) = status, error.kind != .transport { throw error }
+    if case .failed(let error) = status, !TusSession.isTransient(error) { throw error }
     // Another handle made the upload since; it drives it, and this handle stays failed.
     guard claimLive(liveKey) else { return }
     // .pending, not a terminal status, so cancel() and statusChanges() follow the new attempt.
@@ -398,61 +429,154 @@ public actor ResumableUpload {
     loop = Task { await run(from: offset, next: next) }
   }
 
+  /// How many steps in a row may leave the upload where it was before it fails: a `404` or `410`
+  /// recreate, or a chunk the server accepts without moving its offset. A chunk that moves the
+  /// offset refills it. One expiry is recreated as the spec says; a server that loses the upload
+  /// on every chunk would otherwise create uploads forever.
+  static let stallBudget = 5
+
   private func run(from start: Int64, next first: Next) async {
     var offset = start
     var next = first
-    var retry = 0
-    var waited = Duration.zero
-    while !pauseRequested, let record {
+    var retries: Retries?
+    var stalls = 0
+    // The highest offset the server has confirmed for the current upload. A resync that finds a
+    // higher one shows that a `PATCH` whose response was lost did land.
+    var confirmed = start
+    upload: while !pauseRequested, let record {
+      // The signed-in user can change while the loop runs, or after a check that ran before an
+      // `await`. Every request goes out with the token of the user signed in at that moment.
+      if let error = ownerMismatch() {
+        fail(error, keepRecord: true)
+        break upload
+      }
       do {
         switch next {
         case .resync(let conflict):
-          let serverOffset = try await tus.offset(of: record.uploadURL)
+          let serverOffset = try await tus.offset(of: record.uploadURL, retried: false)
           if let conflict, serverOffset == offset {
             fail(conflict, keepRecord: false)
-            break
+            break upload
+          }
+          if serverOffset > confirmed {
+            confirmed = serverOffset
+            retries = nil
+          } else if let retries, retries.outlast(api.configuration.resumable.retryTimeout) {
+            if !pauseRequested { fail(retries.lastError, keepRecord: true) }
+            break upload
           }
           offset = serverOffset
           next = .append
         case .recreate:
           offset = try await recreate(record).lastKnownOffset
+          confirmed = offset
           next = .append
         case .append:
-          guard let more = try await append(at: offset) else { break }
+          guard let more = try await append(at: offset) else { break upload }
+          retries = nil
+          confirmed = max(confirmed, more)
+          if more > offset {
+            stalls = 0
+          } else {
+            guard await stalled(&stalls, "the server accepted a chunk without moving its offset")
+            else { break upload }
+          }
           offset = more
-          retry = 0
-          waited = .zero
           continue
         }
       } catch is CancellationError {
-        break
+        break upload
       } catch TusSession.Failure.offsetConflict(let error) {
+        // The spec counts a 409 resync as one retry attempt, under the same bounds as a
+        // transient failure.
+        guard await retried(after: error, &retries) else { break upload }
         next = .resync(after: error)
       } catch TusSession.Failure.uploadGone {
+        guard await stalled(&stalls, "the upload was gone on every chunk") else { break upload }
         next = .recreate
-      } catch let error as StorageError where error.kind == .transport {
-        retry += 1
-        // Only `retryTimeout` bounds this loop, so each wait keeps a floor of half the cap;
-        // full jitter alone can draw near-zero waits and burst retries at a failing server.
-        let delay = RetryPolicy.default.backoffDelay(retry: retry) { _ in .random(in: 0.5...1) }
-        waited += delay
-        guard waited <= api.configuration.resumable.retryTimeout else {
-          fail(error, keepRecord: true)
-          break
-        }
-        api.configuration.logger.debug(
-          "Resumable upload \(id.rawValue) retrying in \(delay) after: \(LogRedaction.summary(of: error))"
-        )
-        try? await api.configuration.clock.sleep(for: delay)
-        if Task.isCancelled { break }
-        next = .resync(after: nil)
+      } catch let error as StorageError where TusSession.isTransient(error) {
+        guard await retried(after: error, &retries) else { break upload }
+        // A failed `PATCH` resyncs. A failed resync keeps the 409 it may be checking, and a
+        // failed creation is tried again, since a HEAD would only find the lost upload gone.
+        if case .append = next { next = .resync(after: nil) }
       } catch {
         fail(storageError(error), keepRecord: false)
-        break
+        break upload
       }
-      if status.isTerminal { break }
+      if status.isTerminal { break upload }
     }
     loop = nil
+  }
+
+  /// The retries left to the chunk in flight, from its first failure until it lands.
+  private struct Retries {
+    var delays: ArraySlice<Duration>
+    /// The time since the chunk first failed.
+    let elapsed: @Sendable () -> Duration
+    /// The error the upload fails with once a bound is reached.
+    var lastError: StorageError
+
+    /// Whether `timeout` has passed since the chunk first failed, or will have after `wait`.
+    func outlast(_ timeout: Duration, after wait: Duration = .zero) -> Bool {
+      elapsed() + wait >= timeout
+    }
+  }
+
+  /// Counts one retry and waits the next of ``ResumableUploadConfiguration/retryDelays`` before
+  /// it. When no delay is left, or the wait would not end before
+  /// ``ResumableUploadConfiguration/retryTimeout`` counted from the chunk's first failure, fails
+  /// the upload with `error` and keeps the record for a later ``resume()``. Returns `false` when
+  /// the loop has to stop.
+  private func retried(after error: StorageError, _ retries: inout Retries?) async -> Bool {
+    // A pause that came in while the attempt was in flight wins over a spent budget.
+    guard !pauseRequested else { return false }
+    let configuration = api.configuration.resumable
+    var left =
+      retries
+      ?? Retries(
+        delays: configuration.retryDelays[...],
+        elapsed: stopwatch(on: api.configuration.clock), lastError: error)
+    left.lastError = error
+    defer { retries = left }
+    guard let delay = left.delays.popFirst(),
+      !left.outlast(configuration.retryTimeout, after: delay)
+    else {
+      fail(error, keepRecord: true)
+      return false
+    }
+    api.configuration.logger.debug(
+      "Resumable upload \(id.rawValue) retrying in \(delay) after: \(LogRedaction.summary(of: error))"
+    )
+    guard await wait(delay) else { return false }
+    // A wait can end late, for example after the app was suspended.
+    guard !left.outlast(configuration.retryTimeout) else {
+      fail(error, keepRecord: true)
+      return false
+    }
+    return true
+  }
+
+  /// Counts a step that left the upload where it was, then waits with backoff. Once the budget
+  /// is spent, fails the upload with a ``StorageError/Kind-swift.struct/server`` error and keeps
+  /// the record, so ``resume()`` can try again later. Returns `false` when the loop has to stop.
+  private func stalled(_ stalls: inout Int, _ reason: String) async -> Bool {
+    stalls += 1
+    guard stalls <= Self.stallBudget else {
+      fail(
+        StorageError(
+          kind: .server,
+          message: "The upload made no progress after \(Self.stallBudget) attempts: \(reason)."),
+        keepRecord: true)
+      return false
+    }
+    return await wait(RetryPolicy.default.backoffDelay(retry: stalls) { _ in .random(in: 0.5...1) })
+  }
+
+  /// Sleeps for `delay` unless the upload was paused, and returns whether the loop goes on.
+  private func wait(_ delay: Duration) async -> Bool {
+    guard !pauseRequested, !status.isTerminal else { return false }
+    try? await api.configuration.clock.sleep(for: delay)
+    return !Task.isCancelled && !pauseRequested && !status.isTerminal
   }
 
   /// Sends the chunk at `offset` and returns the server's new offset, or `nil` once the upload
@@ -488,7 +612,10 @@ public actor ResumableUpload {
     status = .completed(object)
   }
 
+  /// Fails the upload, unless it already ended: a response that lands after ``cancel()`` must
+  /// not turn the cancellation into a failure.
   private func fail(_ error: StorageError, keepRecord: Bool) {
+    guard !status.isTerminal else { return }
     if !keepRecord, let record { store.remove(record) }
     status = .failed(error)
   }
@@ -517,9 +644,10 @@ public actor ResumableUpload {
     return try await createRecord(source: source)
   }
 
-  /// Creates the upload again on the server for a record the server no longer knows.
+  /// Creates the upload again on the server for a record the server no longer knows. The stale
+  /// record stays until the new one replaces it, so a failed creation still leaves a record that
+  /// ``resume()`` can recreate from.
   private func recreate(_ stale: ResumableUploadRecord) async throws -> ResumableUploadRecord {
-    try? FileManager.default.removeItem(at: store.recordURL(fingerprint: stale.fingerprint))
     let record = try await createRecord(source: stale.source)
     self.record = record
     return record
@@ -555,7 +683,8 @@ public actor ResumableUpload {
       upsert: options.upsert,
       contentType: options.contentType,
       cacheControl: options.cacheControl.rawValue,
-      metadata: options.metadata)
+      metadata: options.metadata,
+      owner: owner)
     try store.save(record)
     return record
   }

@@ -58,7 +58,8 @@ BREAKING CHANGE: This removes the old API
      the marker text in prose in these files: release-please would rewrite the versions after it
    - `CHANGELOG.md` is updated
    - Git tag is created (e.g., `v2.33.0`)
-   - GitHub release is published
+   - GitHub release is created as a draft. `typegen-binaries.yml` attaches the typegen binaries to
+     it and then publishes it (see "Releasing the typegen binary")
 
 ### Release Branches
 
@@ -76,13 +77,20 @@ after that release ships, or each later release PR keeps that version. The first
 `release-as`; later alphas continue from the `v3.0.0-alpha.1` tag on `main`. To start the betas,
 set `prerelease-type` to `beta` and `release-as` to `3.0.0-beta.1`.
 
-## Manual Release
+## Retrying a Release
 
-To manually trigger the release-please workflow:
+`release.yml` runs only after a successful `CI` run on a push to `main`, `release/*`, or `v3`.
+There is no manual trigger: a manual run would skip the CI gate. If a Release run fails, open that
+run in the Actions tab and click "Re-run jobs". The rerun keeps the CI result that started it.
 
-1. Go to Actions tab in GitHub
-2. Select "Release" workflow
-3. Click "Run workflow"
+For a release from `main`, if a typegen job fails, the release stays a draft. Its tag exists, so
+Swift Package Manager already resolves the version, but the release page and the binary downloads
+appear only when the release is published. Click "Re-run failed jobs", not "Re-run all jobs": the
+rerun attaches the binaries and publishes the release. A full rerun starts release-please again,
+which does not create the release a second time, so the typegen jobs are skipped and the release
+stays a draft. You can also run `typegen-binaries.yml` by hand with the tag. A release from
+`release/v2` is published at once; its typegen jobs fail because v2 has no `tools/supabase-typegen`,
+and a rerun does not help.
 
 ## Configuration Files
 
@@ -92,38 +100,92 @@ To manually trigger the release-please workflow:
 
 ## Releasing the typegen binary
 
-`supabase gen types --lang swift` runs `supabase-typegen`, so each release carries prebuilt
+`supabase gen types --lang swift` runs `supabase-typegen`. Supabase CLI 3.3.0 and later
+(`@supabase/typegen` 0.4.0 and later) build it from supabase-swift's source and do not use the
+release binaries. Supabase CLI 3.2.0 and earlier download them, so each release carries prebuilt
 binaries: `supabase-typegen-macos-universal.tar.gz` (arm64 and x86_64) and
 `supabase-typegen-linux-x86_64.tar.gz` (Swift runtime linked statically). Each archive holds only
-the `supabase-typegen` executable. `.github/workflows/typegen-binaries.yml` builds them, and
-`release.yml` calls it with the tag each time release-please creates a release. A pull request
+the `supabase-typegen` executable. Next to them, each release carries `SHA256SUMS`, and each
+archive has a GitHub build provenance attestation. Releases after `v3.0.0-alpha.4` also carry that
+attestation as a Sigstore bundle for each archive, `<archive>.sigstore.json`, so a client can fetch
+it from the release download URL instead of the attestations API. Before the upload, the workflow
+checks each bundle against the signer
+`https://github.com/supabase/supabase-swift/.github/workflows/typegen-binaries.yml@refs/heads/main`.
+To check an archive by hand with the same signer:
+
+```bash
+gh attestation verify supabase-typegen-linux-x86_64.tar.gz --repo supabase/supabase-swift \
+  --bundle supabase-typegen-linux-x86_64.tar.gz.sigstore.json \
+  --cert-identity https://github.com/supabase/supabase-swift/.github/workflows/typegen-binaries.yml@refs/heads/main \
+  --cert-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+`v3.0.0-alpha.4` has no bundle assets. For that release, leave out the `--bundle` line, and `gh`
+fetches the attestation from the attestations API.
+
+`.github/workflows/typegen-binaries.yml` builds
+them, and `release.yml` calls it with the tag each time release-please creates a release. The
+macOS binary is built on a GitHub-hosted runner, so each build starts in a fresh VM. A pull request
 that touches `tools/supabase-typegen` or that workflow runs the same build without a tag: it checks
-the binaries and keeps them as workflow artifacts, and changes no release. To attach the binaries
-to an existing release again, run the workflow by hand with its tag (only a tag that contains
-`tools/supabase-typegen` builds).
+the binaries and keeps them as workflow artifacts, and changes no release.
+
+With immutable releases on, GitHub does not let a published release get new assets.
+release-please therefore creates each release from `main` as a draft, and the workflow publishes it
+as its last step, after the upload. `release-please-config.json` sets `draft` and
+`force-tag-creation` together: GitHub creates no tag for a draft until it is published, and
+release-please ignores a release without a tag when it looks for the last release. Without the
+tag, the next release PR would hold every commit since the release before. Until the release is
+published, its download URLs return 404. release-please's comment on the release PR links to the
+draft's temporary `untagged-…` URL, which also returns 404 after that; open the release from its
+tag instead. `release/v2` has its own config without `draft`, so v2 releases are published at once
+and carry no typegen binaries.
+
+The workflow uploads only to a draft. It stops with an error when the release is already
+published, so a published binary is never replaced, even with immutable releases off. On a draft it
+replaces assets of the same name, so a rerun after an upload that stopped halfway works. Runs for
+the same tag wait for each other, so a second run finds the release published and stops. To attach
+the binaries to a draft by hand, run the workflow with the tag (only a tag that contains
+`tools/supabase-typegen` builds). A published release cannot change; ship a new release instead.
 
 `supabase-typegen --version` prints the release. The value lives in
 `tools/supabase-typegen/Sources/SupabaseTypegen/Version.swift`, which release-please bumps with
 `Sources/Helpers/Version.swift`. The workflow fails if the binary's version does not match the tag.
 The generated file has no version in it, so the goldens do not change on each release.
 
-The CLI (supabase/sdk#264) reads the supabase-swift version from the project's `Package.resolved`
-and downloads `https://github.com/supabase/supabase-swift/releases/download/v<version>/<asset>`
-itself. It takes the macOS archive on darwin arm64 and x64, and the Linux one on linux x64. It
-extracts the entry named `supabase-typegen`. So the asset names, the `v<version>` tag, and one
-`supabase-typegen` file at the archive root are a contract with the CLI. Change none of them
-without a matching change in supabase/sdk.
+Supabase CLI 3.2.0 and earlier (supabase/sdk#264) read the supabase-swift version from the
+project's `Package.resolved` and download
+`https://github.com/supabase/supabase-swift/releases/download/v<version>/<asset>` themselves,
+without a checksum check. They take the macOS archive on darwin arm64 and x64, and the Linux one on
+linux x64. They extract the entry named `supabase-typegen`. So the asset names, the `v<version>`
+tag, and one `supabase-typegen` file at the archive root are a contract with those released CLI
+versions. Change none of them: a released CLI cannot follow the change.
 
-When the download is not possible, the CLI falls back to `supabase-typegen` on the `PATH`. Users
-install it like this (the README has the same steps):
+When the download is not possible, those CLI versions fall back to `supabase-typegen` on the
+`PATH`. Users install it like this (the README has the same steps):
 
 <!-- x-release-please-start-version -->
 ```bash
-VERSION=3.0.0-alpha.3 # the supabase-swift version the project uses
+VERSION=3.0.0-alpha.4 # the supabase-swift version the project uses
 ASSET=supabase-typegen-macos-universal.tar.gz # or supabase-typegen-linux-x86_64.tar.gz
+URL="https://github.com/supabase/supabase-swift/releases/download/v$VERSION"
+TMP=$(mktemp -d)
+curl -fsSL -o "$TMP/$ASSET" "$URL/$ASSET" -o "$TMP/SHA256SUMS" "$URL/SHA256SUMS"
 mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/supabase/supabase-swift/releases/download/v$VERSION/$ASSET" | tar -xz -C ~/.local/bin
-supabase-typegen --version
+# Optional, with the GitHub CLI: uncomment to also check the build provenance before tar runs.
+# gh attestation verify "$TMP/$ASSET" --repo supabase/supabase-swift \
+#   --signer-workflow supabase/supabase-swift/.github/workflows/typegen-binaries.yml &&
+(cd "$TMP" && if command -v sha256sum >/dev/null; then sha256sum --ignore-missing -c SHA256SUMS
+  else shasum -a 256 --ignore-missing -c SHA256SUMS; fi) &&
+  tar -xzf "$TMP/$ASSET" -C ~/.local/bin &&
+  ~/.local/bin/supabase-typegen --version
 ```
 <!-- x-release-please-end -->
+
+The checksum tool (`sha256sum`, or `shasum` on macOS) checks the archive against the release's
+`SHA256SUMS` before `tar` extracts it. That catches a damaged download, but `SHA256SUMS` comes from
+the same release, so it cannot catch someone who replaces both files. The build provenance can:
+uncomment the two `gh attestation verify` lines to check that this repository's typegen release
+workflow built the archive. The attestation does not name the release version, so check that the
+last line prints the version you asked for. Releases up to 3.0.0-alpha.3 have checksums but no
+attestation.
 

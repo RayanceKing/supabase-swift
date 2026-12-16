@@ -189,6 +189,11 @@ public struct TableMacro: ExtensionMacro {
   /// insert would send `isDone` while a filter on the same column sends `is_done`. Nor is the init
   /// — the memberwise init of a `public` struct is internal, and a partial update would otherwise
   /// have to spell out `nil` for every column it leaves alone.
+  ///
+  /// A `Date` field is stored as `_PostgresDateWrite` and taken as `any _PostgresDateWritable`, so
+  /// the init accepts a `Date` or `.serverTime`. A `_PostgresDate` field is stored as
+  /// `_PostgresDayWrite` and taken as `any _PostgresDayWritable`, so it accepts a day or
+  /// `.serverTime`, but not a `Date`.
   static func writeShape(
     named name: String,
     access: String,
@@ -196,8 +201,9 @@ public struct TableMacro: ExtensionMacro {
   ) -> String {
     var lines: [String] = ["  \(access)nonisolated struct \(name): Encodable, Sendable {"]
 
+    let fields = fields.map(WriteField.init)
     for field in fields {
-      lines.append("    \(access)var \(field.property.name): \(field.type)")
+      lines.append("    \(access)var \(field.property.name): \(field.storedType)")
     }
 
     if let codingKeys = codingKeys(for: fields.map(\.property), indent: "    ") {
@@ -207,15 +213,47 @@ public struct TableMacro: ExtensionMacro {
 
     let parameters =
       fields
-      .map { "\($0.property.name): \($0.type)\(postgrestIsOptionalType($0.type) ? " = nil" : "")" }
+      .map { "\($0.property.name): \($0.parameterType)\($0.isOptional ? " = nil" : "")" }
       .joined(separator: ", ")
     lines.append("")
     lines.append("    \(access)init(\(parameters)) {")
     for field in fields {
-      lines.append("      self.\(field.property.name) = \(field.property.name)")
+      lines.append("      self.\(field.property.name) = \(field.assignedValue)")
     }
     lines.append("    }")
     lines.append("  }")
     return lines.joined(separator: "\n")
+  }
+
+  /// One field of a write shape: its stored type, its init parameter, and how the init stores it.
+  struct WriteField {
+    var property: StoredProperty
+    var isOptional: Bool
+    var storedType: String
+    var parameterType: String
+    var assignedValue: String
+
+    init(property: StoredProperty, type: String) {
+      self.property = property
+      isOptional = postgrestIsOptionalType(type)
+      let (write, writable, member): (String, String, String)
+      switch property.unwrappedType {
+      case "Date", "Foundation.Date":
+        (write, writable, member) =
+          ("_PostgresDateWrite", "_PostgresDateWritable", "_postgresDateWrite")
+      case "_PostgresDate", "PostgREST._PostgresDate", "Supabase._PostgresDate":
+        (write, writable, member) =
+          ("_PostgresDayWrite", "_PostgresDayWritable", "_postgresDayWrite")
+      default:
+        storedType = type
+        parameterType = type
+        assignedValue = property.name
+        return
+      }
+      let optional = isOptional ? "?" : ""
+      storedType = "\(write)\(optional)"
+      parameterType = isOptional ? "(any \(writable))?" : "any \(writable)"
+      assignedValue = "\(property.name)\(optional).\(member)"
+    }
   }
 }

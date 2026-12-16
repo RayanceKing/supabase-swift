@@ -236,9 +236,9 @@ jobs:
             ${{ runner.os }}-spm-${{ matrix.config }}-${{ hashFiles('**/Package.resolved') }}-
             ${{ runner.os }}-spm-${{ matrix.config }}-
       - run: swift build -c ${{ matrix.config }}
-      - name: Check compile-failure fixtures
+      - name: Run CompilationTests
         if: matrix.config == 'debug'
-        run: ./scripts/check-compile-failures.sh debug
+        run: ./scripts/swift-test.sh --filter CompilationTests
 
   # Each suite runs in its own job so the slow ones overlap instead of queueing behind one
   # another. The nightly toolchain only runs outside pull requests: it is allowed to fail, so
@@ -351,7 +351,7 @@ jobs:
       # Sticky disks are Linux-only, so macOS keeps actions/cache.
       - name: "Mount Swift build disk"
         if: runner.os == 'Linux'
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1.8.0
         with:
           key: ${{ github.repository }}-integration-${{ matrix.name }}
           path: .build
@@ -367,7 +367,7 @@ jobs:
       - name: "Setup Supabase CLI"
         uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
-          version: latest
+          version: beta
       # start applies migrations and seed itself, so no `db reset` is needed.
       - name: "Start Supabase"
         working-directory: Tests/IntegrationTests
@@ -688,6 +688,8 @@ jobs:
           echo "SwiftLint $INSTALLED"
       - name: Run SwiftLint
         run: swiftlint lint --strict
+      - name: Check that every custom SwiftLint rule fires
+        run: ./scripts/check-lint-rules.sh
 
   ci-success:
     name: CI Success
@@ -745,6 +747,7 @@ jobs:
         env:
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_ACTOR: ${{ github.actor }}
+          SLACK_WEBHOOK: ${{ secrets.SLACK_CLIENT_LIBS_WEBHOOK }}
         run: |
           payload=$(cat <<EOF
           {
@@ -785,4 +788,4 @@ jobs:
           EOF
           )
 
-          curl --proto '=https' -sf -X POST -H 'Content-type: application/json' --data "$payload" "${{ secrets.SLACK_CLIENT_LIBS_WEBHOOK }}"
+          curl --proto '=https' -sf -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK"

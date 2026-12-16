@@ -42,7 +42,6 @@ public struct AuthMFA: Sendable {
   private var api: SessionAPIClient { dependencies.sessionAPI }
   private var authAPI: AuthAPI { dependencies.authAPI }
   private var sessionManager: SessionManager { dependencies.sessionManager }
-  private var sessionStore: SessionStore { dependencies.sessionStore }
 
   /// Enrolls a new, `unverified` TOTP factor.
   ///
@@ -163,6 +162,8 @@ public struct AuthMFA: Sendable {
   /// - Returns: The upgraded session.
   /// - Throws: An error with code ``AuthError/Code-swift.struct/mfaVerificationFailed`` when the code is wrong, or
   ///   ``AuthError/Code-swift.struct/mfaChallengeExpired`` when the challenge has expired.
+  ///   ``AuthError/sessionMissing`` when a sign-out or another sign-in replaced the session while
+  ///   the request was out. The client then keeps what that call stored.
   @discardableResult
   public func verify(factorID: UUID, challengeID: UUID, code: String) async throws -> Session {
     try await commitVerifiedSession {
@@ -182,7 +183,8 @@ public struct AuthMFA: Sendable {
   ///   - credentialResponse: The W3C credential the authenticator produced. It is sent verbatim,
   ///     with its W3C field names.
   /// - Returns: The upgraded session.
-  /// - Throws: ``AuthError/sessionMissing`` when no user is signed in. Else the error of the
+  /// - Throws: ``AuthError/sessionMissing`` when no user is signed in, or when a sign-out or
+  ///   another sign-in replaced the session while the request was out. Else the error of the
   ///   refresh or of the request, or the storage error when the client cannot save the session.
   ///   `CancellationError` when the task is cancelled.
   @_spi(Experimental)
@@ -203,9 +205,7 @@ public struct AuthMFA: Sendable {
   private func commitVerifiedSession(
     _ makeRequest: (_ accessToken: String) throws -> AuthRequest<Session>
   ) async throws -> Session {
-    let session = try await api.authorizedExecute(makeRequest)
-    try await sessionStore.commit(.signedIn(session, event: .mfaChallengeVerified))
-    return session
+    try await api.upgradeSession(emitting: .mfaChallengeVerified, makeRequest)
   }
 
   /// Creates a challenge and verifies it with `code` right away.
@@ -217,7 +217,8 @@ public struct AuthMFA: Sendable {
   ///   - factorID: The ID of the factor to verify.
   ///   - code: The code from the authenticator app.
   /// - Returns: The upgraded session. See ``verify(factorID:challengeID:code:)``.
-  /// - Throws: ``AuthError/sessionMissing`` when no user is signed in. An error with code
+  /// - Throws: ``AuthError/sessionMissing`` when no user is signed in, or when a sign-out or
+  ///   another sign-in replaced the session while the request was out. An error with code
   ///   ``AuthError/Code-swift.struct/mfaVerificationFailed`` when the code is wrong. Else the
   ///   error of the refresh or of a request, or the storage error when the client cannot save
   ///   the session. `CancellationError` when the task is cancelled.
@@ -260,6 +261,31 @@ public struct AuthMFA: Sendable {
   /// Reads the `aal` and `amr` claims of the current access token. Fetches the user's factors from
   /// `GET /user`, like ``factors()``, so ``AssuranceLevelInfo/nextLevel`` reflects enrollments made
   /// on other devices. The stored session is not changed.
+  ///
+  /// The client does not verify the signature of the access token before it reads the claims.
+  /// The level is also only as recent as the token: after the user removes a factor on another
+  /// device, ``AssuranceLevelInfo/currentLevel`` stays `aal2` until the session refreshes. Use the
+  /// result to choose what the app shows, not to grant access. Enforce `aal2` on the server, for
+  /// example in a Row Level Security policy that checks `(auth.jwt() ->> 'aal') = 'aal2'`.
+  ///
+  /// ## Step-up authentication
+  ///
+  /// Before a sensitive action, ask the user to verify a factor when the session is below the
+  /// level the user can reach:
+  ///
+  /// ```swift
+  /// let level = try await supabase.auth.mfa.assuranceLevel()
+  /// if level.nextLevel == .aal2, level.currentLevel != .aal2 {
+  ///   let factors = try await supabase.auth.mfa.factors()
+  ///   if let factor = factors.verified.first(where: { $0.factorType == .totp }) {
+  ///     try await supabase.auth.mfa.challengeAndVerify(factorID: factor.id, code: code)
+  ///   }
+  /// }
+  /// ```
+  ///
+  /// An unverified factor does not count as active MFA, and ``AssuranceLevelInfo/nextLevel``
+  /// ignores it. When the user verifies it once, it becomes a verified factor and the session
+  /// moves to `aal2`.
   ///
   /// - Returns: The current level, the next level, and the methods attached to the session.
   /// - Throws: An error of kind ``AuthError/Kind-swift.struct/sessionMissing`` when no user is

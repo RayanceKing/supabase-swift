@@ -89,6 +89,9 @@ struct ResumableUploadRecord: Hashable, Codable, Sendable {
   let contentType: String?
   let cacheControl: String
   let metadata: JSONObject?
+  /// The signed-in user the upload was made for, or `nil` when there was none. A record of
+  /// another user is never listed or resumed.
+  var owner: String?
 }
 
 /// One JSON file per in-flight resumable upload, plus the sandbox copies of sources the app
@@ -128,22 +131,30 @@ struct ResumableStore: Sendable {
     self.now = now
   }
 
-  /// SHA-256 of the endpoint, bucket, path, size and modification date, so the same file picked
-  /// twice through different temporary URLs is the same upload, and clients of two projects that
-  /// share a record directory never share an upload.
-  static func fingerprint(url: URL, bucketID: String, path: String, fileURL: URL) throws
-    -> Fingerprint
-  {
+  /// SHA-256 of the endpoint, owner, bucket, path, size and modification date, so the same file
+  /// picked twice through different temporary URLs is the same upload, and two projects or two
+  /// users that share a record directory never share an upload.
+  static func fingerprint(
+    url: URL, owner: String?, bucketID: String, path: String, fileURL: URL
+  ) throws -> Fingerprint {
     let (size, modificationDate) = try attributes(of: fileURL)
     return fingerprint(
-      "\(url.absoluteString)\n\(bucketID)\n\(path)\n\(size)\n\(modificationDate.timeIntervalSince1970)"
-    )
+      url: url, owner: owner, bucketID: bucketID, path: path,
+      source: "\(size)\n\(modificationDate.timeIntervalSince1970)")
   }
 
-  static func fingerprint(url: URL, bucketID: String, path: String, data: Data) -> Fingerprint {
+  static func fingerprint(
+    url: URL, owner: String?, bucketID: String, path: String, data: Data
+  ) -> Fingerprint {
     fingerprint(
-      "\(url.absoluteString)\n\(bucketID)\n\(path)\n\(data.count)\n\(SHA256.hash(data: data).hex)"
-    )
+      url: url, owner: owner, bucketID: bucketID, path: path,
+      source: "\(data.count)\n\(SHA256.hash(data: data).hex)")
+  }
+
+  private static func fingerprint(
+    url: URL, owner: String?, bucketID: String, path: String, source: String
+  ) -> Fingerprint {
+    fingerprint("\(url.absoluteString)\n\(owner ?? "")\n\(bucketID)\n\(path)\n\(source)")
   }
 
   private static func fingerprint(_ input: String) -> Fingerprint {
@@ -163,12 +174,15 @@ struct ResumableStore: Sendable {
     try createDirectory()
     try? FileManager.default.removeItem(at: copy)
     try FileManager.default.copyItem(at: fileURL, to: copy)
+    Self.protectCopy(copy)
     return .sandboxCopy
   }
 
   func prepare(data: Data, fingerprint: Fingerprint) throws -> ResumableSource {
     try createDirectory()
-    try data.write(to: sandboxCopyURL(fingerprint: fingerprint), options: .atomic)
+    let copy = sandboxCopyURL(fingerprint: fingerprint)
+    try data.write(to: copy, options: Self.writingOptions)
+    Self.excludeFromBackup(copy)
     return .sandboxCopy
   }
 
@@ -196,8 +210,9 @@ struct ResumableStore: Sendable {
 
   func save(_ record: ResumableUploadRecord) throws {
     try createDirectory()
-    try Self.encoder.encode(record).write(
-      to: recordURL(fingerprint: record.fingerprint), options: .atomic)
+    let url = recordURL(fingerprint: record.fingerprint)
+    try Self.encoder.encode(record).write(to: url, options: Self.writingOptions)
+    Self.excludeFromBackup(url)
   }
 
   /// The record, or `nil` when there is none, it is stale, or it is corrupt: it does not
@@ -206,9 +221,13 @@ struct ResumableStore: Sendable {
   /// touched, since ``directory`` can be a folder the app shares, such as an app group
   /// container.
   ///
+  /// A stale record goes to `prune`, which removes it unless told otherwise.
+  ///
   /// - Throws: The file system's error when the record exists but cannot be read, for example
   ///   while data protection locks it. The record is kept.
-  func record(fingerprint: Fingerprint) throws -> ResumableUploadRecord? {
+  func record(
+    fingerprint: Fingerprint, prune: ((ResumableUploadRecord) -> Void)? = nil
+  ) throws -> ResumableUploadRecord? {
     let url = recordURL(fingerprint: fingerprint)
     let data: Data
     do {
@@ -223,18 +242,21 @@ struct ResumableStore: Sendable {
       return nil
     }
     guard !isStale(record) else {
-      remove(record)
+      (prune ?? remove)(record)
       return nil
     }
     return record
   }
 
   /// Every live record, oldest first. Stale and corrupt ones are removed on the way (see
-  /// ``record(fingerprint:)``); one that cannot be read is skipped and kept. Files whose name
-  /// does not parse as a ``Fingerprint`` are not the store's, and are ignored.
+  /// ``record(fingerprint:prune:)``), a stale one through `prune`; one that cannot be read is
+  /// skipped and kept. Files whose name does not parse as a ``Fingerprint`` are not the
+  /// store's, and are ignored.
   ///
   /// - Throws: ``StorageError`` when the directory cannot be read.
-  func records() throws -> [ResumableUploadRecord] {
+  func records(
+    prune: ((ResumableUploadRecord) -> Void)? = nil
+  ) throws -> [ResumableUploadRecord] {
     guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
     let names: [String]
     do {
@@ -248,7 +270,7 @@ struct ResumableStore: Sendable {
     return
       names
       .compactMap(Fingerprint.init(recordFileName:))
-      .compactMap { try? record(fingerprint: $0) }
+      .compactMap { try? record(fingerprint: $0, prune: prune) }
       .sorted { $0.createdAt < $1.createdAt }
   }
 
@@ -257,6 +279,15 @@ struct ResumableStore: Sendable {
     if record.source == .sandboxCopy {
       try? FileManager.default.removeItem(at: sandboxCopyURL(fingerprint: record.fingerprint))
     }
+  }
+
+  /// Removes `record` only while the record on disk is still `record`. A prune that read a
+  /// stale record must not delete one that replaced it since, such as one a recreate wrote.
+  func removeIfUnchanged(_ record: ResumableUploadRecord) {
+    guard let data = try? Data(contentsOf: recordURL(fingerprint: record.fingerprint)),
+      (try? Self.decoder.decode(ResumableUploadRecord.self, from: data)) == record
+    else { return }
+    remove(record)
   }
 
   /// Deletes the record file and the sandbox copy, if any, for `fingerprint`.
@@ -313,6 +344,40 @@ struct ResumableStore: Sendable {
 
   private func sandboxCopyURL(fingerprint: Fingerprint) -> URL {
     directory.appendingPathComponent("\(fingerprint.rawValue).bin")
+  }
+
+  /// Atomic, and on platforms with data protection readable only after the first unlock: an
+  /// upload can go on while the device is locked, but not before it was ever unlocked.
+  private static var writingOptions: Data.WritingOptions {
+    #if canImport(Darwin)
+      [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+    #else
+      .atomic
+    #endif
+  }
+
+  /// Gives a copied file the protection ``writingOptions`` gives a written one, since a copy
+  /// keeps its source's. Best effort: the upload goes on without it.
+  private static func protectCopy(_ url: URL) {
+    #if canImport(Darwin)
+      try? FileManager.default.setAttributes(
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+        ofItemAtPath: url.path)
+    #endif
+    excludeFromBackup(url)
+  }
+
+  /// Keeps a file the store wrote out of backups: it holds an upload URL or a user's file, and is
+  /// worthless on another device. An atomic write replaces the file, so every write sets it
+  /// again. Per file, not on ``directory``, since that can be a folder the app shares. Best
+  /// effort: the upload goes on without it.
+  private static func excludeFromBackup(_ url: URL) {
+    #if canImport(Darwin)
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      var url = url
+      try? url.setResourceValues(values)
+    #endif
   }
 
   private func createDirectory() throws {

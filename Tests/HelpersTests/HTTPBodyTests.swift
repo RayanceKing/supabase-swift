@@ -7,6 +7,7 @@
 
 import ConcurrencyExtras
 import Foundation
+import TestHelpers
 import Testing
 
 @testable import Helpers
@@ -124,9 +125,10 @@ struct HTTPBodyTests {
     let consumer = Task {
       for try await _ in body {}
     }
-    while pulls.value < 3 { await Task.yield() }
+    let pulled = await waitUntil { pulls.value >= 3 }
 
     consumer.cancel()
+    try #require(pulled)
     _ = await consumer.result
     let afterCancel = pulls.value
     try await Task.sleep(for: .milliseconds(50))
@@ -182,6 +184,40 @@ struct HTTPBodyTests {
     #expect(try Data(contentsOf: url) == Data("old contents".utf8))
     #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["a.txt"])
   }
+
+  #if !os(Windows)
+    @Test
+    func writeToFileCreatesTheTemporaryAndFinalFileOwnerOnly() async throws {
+      let directory = try makeDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let url = directory.appendingPathComponent("a.txt")
+      let (chunks, continuation) = AsyncThrowingStream<ArraySlice<UInt8>, any Error>.makeStream()
+      continuation.yield(ArraySlice([1, 2]))
+      defer { continuation.finish() }
+
+      let write = Task {
+        try await HTTPBody(chunks, length: .unknown, iterationBehavior: .single).write(to: url)
+      }
+      #expect(await waitUntil { (try? temporaryFile(in: directory)) != nil })
+      let temporary = try #require(try temporaryFile(in: directory))
+      let temporaryMode = try permissions(of: directory.appendingPathComponent(temporary))
+      continuation.finish()
+      try await write.value
+
+      #expect(temporaryMode == 0o600)
+      #expect(try permissions(of: url) == 0o600)
+    }
+
+    private func temporaryFile(in directory: URL) throws -> String? {
+      try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        .first { $0.hasSuffix(".download") }
+    }
+
+    private func permissions(of url: URL) throws -> Int {
+      let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+      return (attributes[.posixPermissions] as? NSNumber)?.intValue ?? -1
+    }
+  #endif
 
   @Test
   func writeToAMissingDirectoryThrowsAndCreatesNothing() async throws {

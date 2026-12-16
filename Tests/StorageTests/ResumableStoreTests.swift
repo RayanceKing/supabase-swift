@@ -59,54 +59,59 @@ struct ResumableStoreTests {
     let b = try writeFile("b.mp4")
 
     let fingerprint = try ResumableStore.fingerprint(
-      url: Self.url, bucketID: "bucket", path: "video.mp4", fileURL: a)
+      url: Self.url, owner: nil, bucketID: "bucket", path: "video.mp4", fileURL: a)
 
     #expect(
       fingerprint
         == (try ResumableStore.fingerprint(
-          url: Self.url, bucketID: "bucket", path: "video.mp4", fileURL: b)))
+          url: Self.url, owner: nil, bucketID: "bucket", path: "video.mp4", fileURL: b)))
     #expect(fingerprint.rawValue.count == 64)
     #expect(
       fingerprint
         != (try ResumableStore.fingerprint(
-          url: URL(string: "http://other.test/storage/v1")!, bucketID: "bucket", path: "video.mp4",
+          url: URL(string: "http://other.test/storage/v1")!, owner: nil, bucketID: "bucket",
+          path: "video.mp4",
           fileURL: a)))
     #expect(
       fingerprint
         != (try ResumableStore.fingerprint(
-          url: Self.url, bucketID: "other", path: "video.mp4", fileURL: a)))
+          url: Self.url, owner: nil, bucketID: "other", path: "video.mp4", fileURL: a)))
     #expect(
       fingerprint
         != (try ResumableStore.fingerprint(
-          url: Self.url, bucketID: "bucket", path: "other.mp4", fileURL: a)))
+          url: Self.url, owner: nil, bucketID: "bucket", path: "other.mp4", fileURL: a)))
     #expect(
       fingerprint
         != (try ResumableStore.fingerprint(
-          url: Self.url,
+          url: Self.url, owner: nil,
           bucketID: "bucket", path: "video.mp4", fileURL: writeFile("c.mp4", bytes: 11))))
     #expect(
       fingerprint
         != (try ResumableStore.fingerprint(
-          url: Self.url,
+          url: Self.url, owner: nil,
           bucketID: "bucket", path: "video.mp4",
           fileURL: writeFile("d.mp4", modifiedAt: Date(timeIntervalSince1970: 1)))))
+    #expect(
+      fingerprint
+        != (try ResumableStore.fingerprint(
+          url: Self.url, owner: "alice", bucketID: "bucket", path: "video.mp4", fileURL: a)))
   }
 
   @Test
   func fingerprintOfDataFollowsItsBytes() {
     let fingerprint = ResumableStore.fingerprint(
-      url: Self.url,
+      url: Self.url, owner: nil,
       bucketID: "bucket", path: "video.mp4", data: Data("abc".utf8))
 
     #expect(
       fingerprint
         == ResumableStore.fingerprint(
-          url: Self.url, bucketID: "bucket", path: "video.mp4", data: Data("abc".utf8))
+          url: Self.url, owner: nil, bucketID: "bucket", path: "video.mp4", data: Data("abc".utf8))
     )
     #expect(
       fingerprint
         != ResumableStore.fingerprint(
-          url: Self.url, bucketID: "bucket", path: "video.mp4", data: Data("abd".utf8))
+          url: Self.url, owner: nil, bucketID: "bucket", path: "video.mp4", data: Data("abd".utf8))
     )
   }
 
@@ -187,6 +192,28 @@ struct ResumableStoreTests {
 
     #expect(try store.record(fingerprint: .repeating("1")) == nil)
     #expect(FileManager.default.fileExists(atPath: other.path))
+  }
+
+  /// A prune that read a stale record leaves alone a record that replaced it since, such as one
+  /// a recreate wrote, and that record's sandbox copy.
+  @Test
+  func removingARecordThatWasReplacedKeepsTheReplacement() throws {
+    let stale = record(fingerprint: .repeating("d"), source: .sandboxCopy, expiresAt: .distantPast)
+    var replacement = stale
+    replacement.uploadURL = URL(string: "http://localhost/upload/resumable/xyz")!
+    replacement.expiresAt = .distantFuture
+    try store.save(replacement)
+    try Data("abc".utf8).write(to: storeFile(.repeating("d"), "bin"))
+
+    store.removeIfUnchanged(stale)
+
+    #expect(FileManager.default.fileExists(atPath: storeFile(.repeating("d"), "json").path))
+    #expect(FileManager.default.fileExists(atPath: storeFile(.repeating("d"), "bin").path))
+
+    store.removeIfUnchanged(replacement)
+
+    #expect(!FileManager.default.fileExists(atPath: storeFile(.repeating("d"), "json").path))
+    #expect(!FileManager.default.fileExists(atPath: storeFile(.repeating("d"), "bin").path))
   }
 
   @Test
@@ -423,5 +450,30 @@ struct ResumableStoreTests {
     let store = ResumableStore()
 
     #expect(store.directory.path.hasSuffix("io.supabase.storage/resumable"))
+  }
+
+  /// Records and sandbox copies hold upload URLs and user files, so they stay out of backups and,
+  /// on platforms with data protection, are readable only after the first unlock.
+  @Test
+  func everyFileTheStoreWritesIsExcludedFromBackup() async throws {
+    let fingerprint = Fingerprint.repeating("a")
+    let copied = Fingerprint.repeating("b")
+    _ = try store.prepare(data: Data(repeating: 7, count: 10), fingerprint: fingerprint)
+    _ = try await store.prepare(fileURL: try writeFile("picked.mp4"), fingerprint: copied)
+    try store.save(record(fingerprint: fingerprint, source: .sandboxCopy))
+
+    for file in [
+      storeFile(fingerprint, "bin"), storeFile(copied, "bin"), storeFile(fingerprint, "json"),
+    ] {
+      #if canImport(Darwin)
+        #expect(
+          try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+      #endif
+      // The simulator does not apply data protection.
+      #if (os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)) && !targetEnvironment(simulator)
+        let protection = try FileManager.default.attributesOfItem(atPath: file.path)[.protectionKey]
+        #expect(protection as? FileProtectionType == .completeUntilFirstUserAuthentication)
+      #endif
+    }
   }
 }
