@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.55.10](https://github.com/supabase/supabase-swift/compare/v2.55.9...v2.55.10) (2026-12-21)
+
+
+### Bug Fixes
+
+* **realtime:** resume URLSessionWebSocket.connect continuation at most once ([#1988](https://github.com/supabase/supabase-swift/issues/1988)) ([ddb3bfd](https://github.com/supabase/supabase-swift/commit/ddb3bfdd477e25c891d24ed1b0b80a61b73d267f))
+
 ## [2.55.9](https://github.com/supabase/supabase-swift/compare/v2.55.8...v2.55.9) (2026-12-17)
 
 
